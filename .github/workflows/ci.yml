@@ -1,0 +1,65 @@
+name: CI
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+    branches: [main, develop]
+
+jobs:
+  build:
+    name: Lint, Test & Build
+    runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        image: postgis/postgis:16-3.4-alpine
+        env:
+          POSTGRES_USER: wasselni
+          POSTGRES_PASSWORD: wasselni
+          POSTGRES_DB: wasselni_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U wasselni"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 5
+
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 5
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.22"
+          cache: true
+
+      - name: Download dependencies
+        run: go mod download
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Build
+        run: go build -o /dev/null ./cmd/api
+
+      - name: Test
+        env:
+          DATABASE_URL: postgres://wasselni:wasselni@localhost:5432/wasselni_test?sslmode=disable
+          REDIS_URL: redis://localhost:6379/0
+          JWT_SECRET: ci-test-secret
+          ENVIRONMENT: test
+          SMS_PROVIDER: mock
+          OCR_PROVIDER: mock
+          MAPS_PROVIDER: nominatim
+        run: go test ./... -timeout 60s

@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/safdev758/wasselni-backend/internal/auth"
@@ -86,6 +87,106 @@ func GetUserType(ctx context.Context) string {
 	return v
 }
 
-func RateLimit(next http.Handler) http.Handler {
-	return next
+// RequireAdmin middleware ensures the authenticated user is an admin
+func RequireAdmin(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		userType := GetUserType(r.Context())
+		if userType != "admin" {
+			http.Error(w, `{"error":"admin access required"}`, http.StatusForbidden)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// RateLimitConfig tunes the token-bucket for a route group.
+type RateLimitConfig struct {
+	// Max requests allowed per window.
+	Requests int
+	// Window duration.
+	Window time.Duration
+}
+
+type ipBucket struct {
+	tokens  int
+	resetAt time.Time
+}
+
+type limiter struct {
+	mu      sync.Mutex
+	buckets map[string]*ipBucket
+	cfg     RateLimitConfig
+}
+
+// RateLimit builds a per-IP sliding-window rate limiter middleware.
+// Use the convenience wrappers RateLimitAuth and RateLimitStrict for
+// the standard auth and admin-login presets.
+func RateLimit(cfg RateLimitConfig) func(http.Handler) http.Handler {
+	l := &limiter{
+		buckets: make(map[string]*ipBucket),
+		cfg:     cfg,
+	}
+	// Background cleanup to avoid unbounded map growth.
+	go func() {
+		ticker := time.NewTicker(5 * time.Minute)
+		for range ticker.C {
+			now := time.Now()
+			l.mu.Lock()
+			for ip, b := range l.buckets {
+				if now.After(b.resetAt) {
+					delete(l.buckets, ip)
+				}
+			}
+			l.mu.Unlock()
+		}
+	}()
+
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			ip := realIP(r)
+			now := time.Now()
+
+			l.mu.Lock()
+			b, ok := l.buckets[ip]
+			if !ok || now.After(b.resetAt) {
+				b = &ipBucket{tokens: l.cfg.Requests, resetAt: now.Add(l.cfg.Window)}
+				l.buckets[ip] = b
+			}
+			if b.tokens <= 0 {
+				l.mu.Unlock()
+				w.Header().Set("Content-Type", "application/json")
+				w.Header().Set("Retry-After", "60")
+				w.WriteHeader(http.StatusTooManyRequests)
+				w.Write([]byte(`{"error":"too many requests"}`))
+				return
+			}
+			b.tokens--
+			l.mu.Unlock()
+
+			next.ServeHTTP(w, r)
+		})
+	}
+}
+
+// RateLimitAuth applies a 10 req/min limit — suitable for OTP send/verify.
+func RateLimitAuth() func(http.Handler) http.Handler {
+	return RateLimit(RateLimitConfig{Requests: 10, Window: time.Minute})
+}
+
+// RateLimitStrict applies a 3 req/min limit — suitable for admin login.
+func RateLimitStrict() func(http.Handler) http.Handler {
+	return RateLimit(RateLimitConfig{Requests: 3, Window: time.Minute})
+}
+
+// realIP extracts the client IP, respecting X-Forwarded-For if behind a proxy.
+func realIP(r *http.Request) string {
+	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
+		parts := strings.SplitN(xff, ",", 2)
+		return strings.TrimSpace(parts[0])
+	}
+	ip := r.RemoteAddr
+	if i := strings.LastIndex(ip, ":"); i != -1 {
+		ip = ip[:i]
+	}
+	return ip
 }

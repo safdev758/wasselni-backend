@@ -27,5 +27,8 @@ vendor/
 .DS_Store
 Thumbs.db
 
+# Local uploads (avatars, etc.)
+data/
+
 # Docker
 docker-compose.override.yml

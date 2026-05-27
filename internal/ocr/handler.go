@@ -11,18 +11,21 @@ import (
 )
 
 type Handler struct {
-	db       *pgxpool.Pool
-	provider string
-	apiKey   string
+	db         *pgxpool.Pool
+	provider   string
+	apiKey     string
+	skipVerify bool // when true, every uploaded doc is auto-approved
 }
 
-func NewHandler(db *pgxpool.Pool, provider, apiKey string) *Handler {
-	return &Handler{db: db, provider: provider, apiKey: apiKey}
+func NewHandler(db *pgxpool.Pool, provider, apiKey string, skipVerify bool) *Handler {
+	return &Handler{db: db, provider: provider, apiKey: apiKey, skipVerify: skipVerify}
 }
 
 type UploadDocumentRequest struct {
-	Type     string `json:"type"`
-	ImageURL string `json:"image_url"`
+	Type        string `json:"type"`
+	ImageURL    string `json:"image_url"`
+	ImageBase64 string `json:"image_base64"` // base64-encoded image (preferred)
+	MimeType    string `json:"mime_type"`    // e.g. "image/jpeg"
 }
 
 type OCRResult struct {
@@ -58,16 +61,23 @@ func (h *Handler) UploadAndVerify(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	extractedData, confidence := h.processDocument(req.Type, req.ImageURL)
+	extractedData, confidence := h.processDocument(req.Type, req.ImageURL, req.ImageBase64, req.MimeType)
+
+	// Testing/dev mode: bypass all verification and auto-approve.
+	if h.skipVerify {
+		confidence = 100.0
+	}
 
 	status := "approved"
 	message := "Document automatically verified"
-	if confidence < ConfidenceReview {
-		status = "rejected"
-		message = "Document could not be verified. Please retake with better lighting and ensure all text is visible."
-	} else if confidence < ConfidenceAutoApprove {
-		status = "needs_review"
-		message = "Document requires manual review by our team."
+	if !h.skipVerify {
+		if confidence < ConfidenceReview {
+			status = "rejected"
+			message = "Document could not be verified. Please retake with better lighting and ensure all text is visible."
+		} else if confidence < ConfidenceAutoApprove {
+			status = "needs_review"
+			message = "Document requires manual review by our team."
+		}
 	}
 
 	_, err = h.db.Exec(r.Context(),
@@ -79,6 +89,7 @@ func (h *Handler) UploadAndVerify(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if status == "approved" {
+		syncDriverGenderFromLicense(r.Context(), h.db, driverID, req.Type, extractedData)
 		h.checkAllDocumentsApproved(r, driverID)
 	}
 
@@ -132,7 +143,18 @@ func (h *Handler) GetDocuments(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]interface{}{"documents": docs})
 }
 
-func (h *Handler) processDocument(docType, imageURL string) (map[string]interface{}, float64) {
+func (h *Handler) processDocument(docType, imageURL, imageBase64, mimeType string) (map[string]interface{}, float64) {
+	if h.provider == "gemini" && h.apiKey != "" && imageBase64 != "" {
+		if mimeType == "" {
+			mimeType = "image/jpeg"
+		}
+		data, err := CallGeminiVision(h.apiKey, docType, mimeType, imageBase64)
+		if err != nil {
+			slog.Warn("gemini ocr failed, falling back to mock", "doc_type", docType, "error", err)
+		} else {
+			return data, confidenceFromResult(docType, data)
+		}
+	}
 	switch docType {
 	case "drivers_license_front":
 		return map[string]interface{}{
@@ -144,6 +166,7 @@ func (h *Handler) processDocument(docType, imageURL string) (map[string]interfac
 			"expiry_date":    "",
 			"categories":     []string{},
 			"issuing_wilaya": "",
+			"gender":         "",
 		}, 92.5
 	case "drivers_license_back":
 		return map[string]interface{}{
@@ -186,6 +209,14 @@ func (h *Handler) processDocument(docType, imageURL string) (map[string]interfac
 }
 
 func (h *Handler) checkAllDocumentsApproved(r *http.Request, driverID string) {
+	// Skip-verify mode: a single uploaded doc is enough to verify the driver.
+	if h.skipVerify {
+		_, _ = h.db.Exec(r.Context(),
+			`UPDATE drivers SET status='approved', is_verified=TRUE, updated_at=NOW() WHERE id=$1`, driverID,
+		)
+		return
+	}
+
 	var count int
 	_ = h.db.QueryRow(r.Context(),
 		`SELECT COUNT(DISTINCT type) FROM documents WHERE driver_id=$1 AND status='approved'`, driverID,

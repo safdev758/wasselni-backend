@@ -35,19 +35,31 @@ go run ./cmd/api
 
 ## Environment Variables
 
+Copy `.env.example` to `.env` and fill in values. Key variables:
+
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `PORT` | `8080` | Server port |
 | `DATABASE_URL` | `postgres://...localhost` | PostgreSQL connection string |
 | `REDIS_URL` | `redis://localhost:6379/0` | Redis connection string |
-| `JWT_SECRET` | dev default | JWT signing secret |
-| `JWT_EXPIRY_SECS` | `86400` | Token expiry in seconds |
-| `SMS_PROVIDER` | `mock` | SMS provider (mock/twilio) |
-| `OCR_PROVIDER` | `mock` | OCR provider (mock/mindee/google) |
-| `MAPS_PROVIDER` | `nominatim` | Maps provider |
-| `MAPS_API_KEY` | - | Maps API key |
-| `ENVIRONMENT` | `development` | Environment name |
-| `ALLOWED_ORIGINS` | `*` | CORS origins |
+| `JWT_SECRET` | dev default | **Change in production** |
+| `JWT_EXPIRY_SECS` | `86400` | Token expiry (seconds) |
+| `SMS_PROVIDER` | `mock` | `mock` \| `smssak` |
+| `SMS_API_KEY` | - | API key for SMS provider |
+| `OCR_PROVIDER` | `mock` | `mock` \| `mindee` \| `google` |
+| `OCR_API_KEY` | - | API key for OCR provider |
+| `MAPS_PROVIDER` | `nominatim` | `nominatim` \| `google` |
+| `ORS_API_KEY` | - | OpenRouteService — turn-by-turn routing |
+| `TURN_SERVER` | Google STUN | STUN/TURN URI for WebRTC |
+| `TURN_USER` | - | TURN username |
+| `TURN_PASSWORD` | - | TURN credential |
+| `ENVIRONMENT` | `development` | `development` \| `production` |
+| `ALLOWED_ORIGINS` | `*` | Comma-separated CORS origins |
+| `MAX_UPLOAD_SIZE_MB` | `10` | Max document upload size |
+| `SKIP_VERIFICATION` | `false` | Auto-approve drivers (dev only) |
+| `ADMIN_BOOTSTRAP_EMAIL` | - | Creates first admin on startup |
+| `ADMIN_BOOTSTRAP_PASSWORD` | - | Password for bootstrap admin |
+| `SENTRY_DSN` | - | Optional Sentry error tracking DSN |
 
 ## API Endpoints
 
@@ -91,3 +103,46 @@ go run ./cmd/api
 
 ### WebSocket
 - `GET /api/v1/ws` - Real-time connection (requires auth token)
+
+### Notifications
+- `POST /api/v1/notifications/push-token` - Register push token
+- `GET /api/v1/notifications/preferences` - Get notification preferences
+- `PUT /api/v1/notifications/preferences` - Update notification preferences
+
+### Admin (JWT required — admin role)
+- `POST /api/v1/admin/login` - Admin login
+- `GET /api/v1/admin/drivers` - List all drivers
+- `GET /api/v1/admin/drivers/:id` - Get driver detail
+- `PATCH /api/v1/admin/drivers/:id/verification` - Approve / reject / flag driver
+- `GET /api/v1/admin/users` - List all users
+- `GET /api/v1/admin/users/:id` - Get user detail
+- `GET /api/v1/admin/rides` - List all rides
+- `GET /api/v1/admin/rides/:id` - Get ride detail
+- `GET /api/v1/admin/reports` - List reports
+- `GET /api/v1/admin/reports/:id` - Get report
+- `PUT /api/v1/admin/reports/:id/resolve` - Resolve report
+- `GET /api/v1/admin/revenue` - Revenue metrics (`?period=7d|30d|ytd`)
+- `GET /api/v1/admin/transactions` - Paginated transaction list
+- `GET /api/v1/admin/audit` - Audit log (`?limit=&offset=&q=&entity=`)
+- `GET /api/v1/admin/settings` - Platform settings
+- `PATCH /api/v1/admin/settings` - Update platform settings
+- `GET /api/v1/admin/profile` - Admin profile
+- `PATCH /api/v1/admin/profile` - Update admin profile
+- `POST /api/v1/admin/change-password` - Change admin password
+- `GET /api/v1/admin/safety/incidents` - Safety incidents
+- `GET /api/v1/admin/safety/anomalies` - Route anomalies
+- `PUT /api/v1/admin/safety/incidents/:id/resolve` - Resolve incident
+
+## Migrations
+
+SQL migration files live in `migrations/`. They run **automatically on startup** via `database.RunMigrations()`. No manual `migrate` command needed.
+
+```
+001_initial.up.sql
+002_ride_enhancements.up.sql
+003_safety.up.sql
+004_admin.up.sql
+005_notifications.up.sql
+006_platform_settings.up.sql
+007_audit_logs.up.sql
+```

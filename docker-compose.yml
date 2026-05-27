@@ -31,15 +31,23 @@ services:
     build: .
     ports:
       - "8080:8080"
+    restart: on-failure
     environment:
       PORT: "8080"
       DATABASE_URL: "postgres://wasselni:wasselni@postgres:5432/wasselni?sslmode=disable"
       REDIS_URL: "redis://redis:6379/0"
       JWT_SECRET: "wasselni-dev-secret-change-in-prod"
+      JWT_EXPIRY_SECS: "86400"
       ENVIRONMENT: "development"
       ALLOWED_ORIGINS: "*"
+      SMS_PROVIDER: "mock"
       OCR_PROVIDER: "mock"
       MAPS_PROVIDER: "nominatim"
+      SKIP_VERIFICATION: "false"
+      ADMIN_BOOTSTRAP_EMAIL: "${ADMIN_BOOTSTRAP_EMAIL:-admin@example.com}"
+      ADMIN_BOOTSTRAP_PASSWORD: "${ADMIN_BOOTSTRAP_PASSWORD:-changeme}"
+      SENTRY_DSN: "${SENTRY_DSN:-}"
+      # Migrations run automatically on API startup via database.RunMigrations()
     depends_on:
       postgres:
         condition: service_healthy

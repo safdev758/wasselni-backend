@@ -2,26 +2,101 @@ package auth
 
 import (
 	"context"
-	"crypto/rand"
 	"encoding/json"
-	"fmt"
+	"errors"
 	"log/slog"
-	"math/big"
 	"net/http"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/safdev758/wasselni-backend/internal/sms"
 	"github.com/safdev758/wasselni-backend/pkg/validator"
 )
 
-type Handler struct {
-	db        *pgxpool.Pool
-	jwtSecret string
-	expiry    int
+// phoneRateLimiter prevents OTP brute force attacks
+type phoneRateLimiter struct {
+	mu       sync.Mutex
+	attempts map[string][]time.Time
 }
 
-func NewHandler(db *pgxpool.Pool, jwtSecret string, expiry int) *Handler {
-	return &Handler{db: db, jwtSecret: jwtSecret, expiry: expiry}
+func newPhoneRateLimiter() *phoneRateLimiter {
+	limiter := &phoneRateLimiter{
+		attempts: make(map[string][]time.Time),
+	}
+	// Cleanup old entries every 10 minutes
+	go func() {
+		ticker := time.NewTicker(10 * time.Minute)
+		defer ticker.Stop()
+		for range ticker.C {
+			limiter.cleanup()
+		}
+	}()
+	return limiter
+}
+
+func (p *phoneRateLimiter) allow(phone string) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	
+	now := time.Now()
+	cutoff := now.Add(-15 * time.Minute)
+	
+	// Clean old attempts for this phone
+	var recent []time.Time
+	for _, t := range p.attempts[phone] {
+		if t.After(cutoff) {
+			recent = append(recent, t)
+		}
+	}
+	
+	// Max 5 OTP requests per 15 minutes per phone
+	if len(recent) >= 5 {
+		return false
+	}
+	
+	p.attempts[phone] = append(recent, now)
+	return true
+}
+
+func (p *phoneRateLimiter) cleanup() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	
+	now := time.Now()
+	cutoff := now.Add(-15 * time.Minute)
+	
+	for phone, attempts := range p.attempts {
+		var recent []time.Time
+		for _, t := range attempts {
+			if t.After(cutoff) {
+				recent = append(recent, t)
+			}
+		}
+		if len(recent) == 0 {
+			delete(p.attempts, phone)
+		} else {
+			p.attempts[phone] = recent
+		}
+	}
+}
+
+type Handler struct {
+	db            *pgxpool.Pool
+	sms           sms.Provider
+	jwtSecret     string
+	expiry        int
+	phoneLimiter  *phoneRateLimiter
+}
+
+func NewHandler(db *pgxpool.Pool, smsProvider sms.Provider, jwtSecret string, expiry int) *Handler {
+	return &Handler{
+		db:           db,
+		sms:          smsProvider,
+		jwtSecret:    jwtSecret,
+		expiry:       expiry,
+		phoneLimiter: newPhoneRateLimiter(),
+	}
 }
 
 type SendOTPRequest struct {
@@ -57,25 +132,26 @@ func (h *Handler) SendOTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Check phone-based rate limit
+	if !h.phoneLimiter.allow(req.Phone) {
+		writeError(w, http.StatusTooManyRequests, "too many OTP requests for this phone number, please try again later")
+		return
+	}
+
 	if req.UserType == "" {
 		req.UserType = "rider"
 	}
 
-	code := generateOTP()
-
-	_, err := h.db.Exec(r.Context(),
-		`INSERT INTO otp_codes (phone, code, user_type, expires_at) VALUES ($1, $2, $3, $4)`,
-		req.Phone, code, req.UserType, time.Now().Add(5*time.Minute),
-	)
-	if err != nil {
-		slog.Error("insert otp", "error", err)
-		writeError(w, http.StatusInternalServerError, "failed to send OTP")
+	if err := h.sms.SendOTP(r.Context(), req.Phone); err != nil {
+		slog.Error("send otp", "provider", h.sms.Name(), "phone", req.Phone, "error", err)
+		writeError(w, http.StatusBadGateway, "failed to send OTP")
 		return
 	}
 
-	slog.Info("OTP generated", "phone", req.Phone, "code", code)
-
-	writeJSON(w, http.StatusOK, map[string]string{"message": "OTP sent successfully"})
+	writeJSON(w, http.StatusOK, map[string]string{
+		"message":  "OTP sent successfully",
+		"provider": h.sms.Name(),
+	})
 }
 
 func (h *Handler) VerifyOTP(w http.ResponseWriter, r *http.Request) {
@@ -94,17 +170,15 @@ func (h *Handler) VerifyOTP(w http.ResponseWriter, r *http.Request) {
 		req.UserType = "rider"
 	}
 
-	var otpID string
-	err := h.db.QueryRow(r.Context(),
-		`SELECT id FROM otp_codes WHERE phone=$1 AND code=$2 AND user_type=$3 AND expires_at > NOW() AND used=FALSE ORDER BY created_at DESC LIMIT 1`,
-		req.Phone, req.Code, req.UserType,
-	).Scan(&otpID)
-	if err != nil {
-		writeError(w, http.StatusBadRequest, "invalid or expired OTP")
+	if err := h.sms.VerifyOTP(r.Context(), req.Phone, req.Code); err != nil {
+		if errors.Is(err, sms.ErrInvalidOTP) {
+			writeError(w, http.StatusBadRequest, "invalid or expired OTP")
+			return
+		}
+		slog.Error("verify otp", "provider", h.sms.Name(), "phone", req.Phone, "error", err)
+		writeError(w, http.StatusBadGateway, "OTP verification failed")
 		return
 	}
-
-	_, _ = h.db.Exec(r.Context(), `UPDATE otp_codes SET used=TRUE WHERE id=$1`, otpID)
 
 	if req.UserType == "driver" {
 		h.handleDriverAuth(w, r.Context(), req)
@@ -142,13 +216,17 @@ func (h *Handler) handleRiderAuth(w http.ResponseWriter, ctx context.Context, re
 		return
 	}
 
+	var riderGender string
+	_ = h.db.QueryRow(ctx, `SELECT gender FROM users WHERE id=$1`, userID).Scan(&riderGender)
+
 	writeJSON(w, http.StatusOK, AuthResponse{
 		AccessToken:  accessToken,
 		RefreshToken: refreshToken,
 		User: map[string]interface{}{
-			"id":    userID,
-			"phone": req.Phone,
-			"name":  name,
+			"id":     userID,
+			"phone":  req.Phone,
+			"name":   name,
+			"gender": riderGender,
 		},
 	})
 }
@@ -194,14 +272,6 @@ func (h *Handler) handleDriverAuth(w http.ResponseWriter, ctx context.Context, r
 			"is_onboarded": isOnboarded,
 		},
 	})
-}
-
-func generateOTP() string {
-	n, err := rand.Int(rand.Reader, big.NewInt(900000))
-	if err != nil {
-		return "123456"
-	}
-	return fmt.Sprintf("%06d", n.Int64()+100000)
 }
 
 func writeJSON(w http.ResponseWriter, status int, v interface{}) {
